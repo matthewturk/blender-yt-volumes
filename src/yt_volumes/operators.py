@@ -1024,6 +1024,10 @@ def _render_current_frame(context, write_still=True):
                     fit = yt_idv_renderer.gn_tf_fit(request.volume.dataset.dataset_id)
                     if fit is not None:
                         transfer_function_nodes.update_distribution(obj, fit["points"])
+                try:
+                    annotations.update_colorbars(obj)  # after the render: it may have refit the range
+                except Exception as exc:
+                    log(f"{obj.name!r}: colorbar not updated: {type(exc).__name__}: {exc}")
                 if record_provenance and view_index == 0:
                     info = None
                     if props.renderer_mode in YT_IDV_RENDERER_MODES:

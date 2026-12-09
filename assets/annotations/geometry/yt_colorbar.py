@@ -1,5 +1,6 @@
-# Node-group asset "yt Colorbar" (GeometryNodeTree), dumped by nodebpy.assets.dump_library.
+# Node-group asset "yt Colorbar" (GeometryNodeTree).
 # Rebuild the library with nodebpy.assets.build_library (nodebpy build).
+# Hand-written: re-exporting from a .blend replaces table_row with inline nodes.
 import bpy
 from bpy.types import GeometryNodeTree
 from nodebpy import TreeBuilder
@@ -12,9 +13,13 @@ class YtColorbar(CustomGeometryGroup):
 
     def _build_group(self, tree: TreeBuilder[GeometryNodeTree]) -> None:
         _geometry = tree.inputs.geometry("Geometry")
-        volume = tree.inputs.object(
+        _volume = tree.inputs.object(
             "Volume",
-            description="The volume whose Geometry Nodes transfer function to show",
+            description="The volume whose transfer function to show; the add-on keeps Table in step with it",
+        )
+        table = tree.inputs.image(
+            "Table",
+            description="The Volume's transfer function, written by the add-on: rows of RGB, opacity and log10 value",
         )
         width = tree.inputs.float(
             "Width", 0.6, description="Length of the bar, in frame widths"
@@ -63,45 +68,32 @@ class YtColorbar(CustomGeometryGroup):
         math_1 = ticks_every.max(0.001)
         math_2 = height * 0.4
         math_3 = math_2 * -1.0 - label_size * 0.3
-        instances_to_points = g.InstancesToPoints(g.ObjectInfo(volume).o.geometry)
-        domain_size = g.DomainSize(geometry=instances_to_points, component="POINTCLOUD")
-        math_4 = domain_size.o.point_count - 1.0
-        sample_index = g.SampleIndex.point.float(
-            instances_to_points,
-            g.NamedAttribute.float("yt_tf_alpha").o.attribute,
-            index,
-        )
-        math_5 = (
-            sample_index.o.value.log(10.0) / opacity_decades + 1.0
-        ) * g.Math.greater_than(sample_index, 0.0)
-        math_6 = sample_index.o.value + g.Math.greater_than(
-            opacity_decades, 0.0
-        ).o.value * (math_5 - sample_index)
+        count = g.ImageInfo(table).o.width
+        math_4 = count - 1.0
+
+        def table_row(column, row):
+            """A column's pixel in one of the table's three rows (RGB, opacity, log10 value)."""
+            at = g.CombineXYZ((column + 0.5) / count.max(1.0), (row + 0.5) / 3.0)
+            return g.ImageTexture(table, at, interpolation="Closest", extension="EXTEND").o.color
+
+        alpha = g.SeparateColor(table_row(index.o.index, 1.0)).o.red
+        math_5 = (alpha.log(10.0) / opacity_decades + 1.0) * g.Math.greater_than(alpha, 0.0)
+        math_6 = alpha + g.Math.greater_than(opacity_decades, 0.0).o.value * (math_5 - alpha)
         combine_xyz = g.CombineXYZ(
             x=index.o.index / math_4 * width,
             y=height.mul_add(1.25, math_6.clamp() * opacity_height),
         )
-        sample_index_1 = g.SampleIndex.point.float(
-            instances_to_points, g.NamedAttribute.float("yt_tf_log10_value").o.attribute
-        )
-        math_7 = (sample_index_1.o.value / math_1).ceil() * math_1
-        sample_index_2 = g.SampleIndex.point.float(
-            instances_to_points,
-            g.NamedAttribute.float("yt_tf_log10_value").o.attribute,
-            math_4,
-        )
-        math_8 = sample_index_2.o.value - sample_index_1
+        low = g.SeparateColor(table_row(0.0, 2.0)).o.red
+        math_7 = (low / math_1).ceil() * math_1
+        high = g.SeparateColor(table_row(math_4, 2.0)).o.red
+        math_8 = high - low
         math_9 = (
-            ((sample_index_2.o.value - math_7) / math_1 + 0.0001).floor() + 1.0
+            ((high - math_7) / math_1 + 0.0001).floor() + 1.0
         ).max(0.0) * g.Math.greater_than(math_8, 0.0)
         position = g.Position().o.position
-        sample_index_3 = g.SampleIndex.point.color(
-            instances_to_points,
-            g.NamedAttribute.color("yt_tf_color").o.attribute,
-            (position.x / width * math_4).round(),
-        )
+        bar_color = table_row((position.x / width * math_4).round(), 0.0)
         curve_to_mesh = (
-            g.MeshLine(count=domain_size.o.point_count, offset=(1.0, 0.0, 0.0))
+            g.MeshLine(count=count, offset=(1.0, 0.0, 0.0))
             >> g.SetPosition(position=combine_xyz)
             >> g.MeshToCurve()
             >> g.CurveToMesh(
@@ -116,7 +108,7 @@ class YtColorbar(CustomGeometryGroup):
             )
             >> g.StoreNamedAttribute.point.float(name="yt_tick_value", value=position.x)
             >> g.SetPosition(
-                position=g.CombineXYZ((position.x - sample_index_1) / math_8 * width)
+                position=g.CombineXYZ((position.x - low) / math_8 * width)
             )
         )
         for_each = g.ForEachGeometryElementZone(geometry=set_position)
@@ -129,14 +121,14 @@ class YtColorbar(CustomGeometryGroup):
             g.Grid(
                 size_x=width,
                 size_y=height,
-                vertices_x=domain_size.o.point_count,
+                vertices_x=count,
                 vertices_y=2,
             )
             >> g.TransformGeometry(
                 translation=g.CombineXYZ(x=width * 0.5, y=height * 0.5)
             )
             >> g.StoreNamedAttribute.point.color(
-                name="yt_annotation_color", value=sample_index_3
+                name="yt_annotation_color", value=bar_color
             )
         )
         transform_geometry = g.TransformGeometry(
