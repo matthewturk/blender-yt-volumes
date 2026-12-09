@@ -1618,9 +1618,12 @@ def test_a_colorbar_ticks_whole_decades_of_the_fitted_range(clean_scene_with_pro
     try:
         scene = bpy.context.scene
         volume = _flagged_cube()
+        props = volume.volume_override
+        props.renderer_mode = "YT_IDV_GN_TRANSFER_FUNCTION"
+        props.tf_fit_range = False
+        props.tf_log_min, props.tf_log_max = -2.3, 1.7
         tfn.add_transfer_function_modifier(volume)
-        n = tfn.NBINS
-        tfn.update_distribution(volume, {"volume_fraction": np.zeros(n), "mass_fraction": np.zeros(n), "log10_value": np.linspace(-2.3, 1.7, n)})
+        bpy.context.view_layer.update()
         colorbar = annotations.add_colorbar(scene, volume)
         overlay = scene.yt_annotation_scene
         scene.frame_set(7)
@@ -1638,6 +1641,41 @@ def test_a_colorbar_ticks_whole_decades_of_the_fitted_range(clean_scene_with_pro
         xs = np.array([v.co.x for v in mesh.vertices if abs(v.co.y - tick_bottom) < 1e-5])
         centers = sorted({round(float(x), 4) for x in (xs[::2] + xs[1::2]) / 2})  # each tick's two bottom corners
         assert centers == pytest.approx([0.6 * (d + 2.3) / 4.0 for d in (-2, -1, 0, 1)], abs=1e-4)
+    finally:
+        annotations.unregister()
+
+
+def test_a_colorbar_shows_whichever_transfer_function_the_volume_renders_with(clean_scene_with_props):
+    from yt_volumes import annotations, transfer_function_nodes as tfn
+
+    pytest.importorskip("yt")
+    annotations.register()
+    try:
+        scene = bpy.context.scene
+        volume = _flagged_cube()
+        props = volume.volume_override
+        props.renderer_mode = "YT_IDV_GN_TRANSFER_FUNCTION"
+        props.tf_fit_range = False
+        props.tf_log_min, props.tf_log_max = -26.0, -20.0
+        tfn.add_transfer_function_modifier(volume)
+        bpy.context.view_layer.update()
+        colorbar = annotations.add_colorbar(scene, volume)
+        image = annotations._get_input(colorbar.modifiers[0], annotations.TABLE_INPUT)
+        rows = np.array(image.pixels[:]).reshape(3, annotations.TABLE_BINS, 4)
+        assert rows[2, [0, -1], 0] == pytest.approx([-26.0, -20.0], abs=1e-4)
+        assert rows[1, -1, 0] == pytest.approx(0.8, abs=0.01)  # the starter opacity curve's top
+
+        props.renderer_mode = "YT_IDV_TRANSFER_FUNCTION"  # yt Layers: no Geometry Nodes involved
+        props.tf_log_min, props.tf_log_max = -30.0, -10.0
+        props.tf_n_layers = 5
+        annotations.update_colorbars(volume)
+        rows = np.array(image.pixels[:]).reshape(3, annotations.TABLE_BINS, 4)
+        assert rows[2, [0, -1], 0] == pytest.approx([-30.0, -10.0], abs=1e-4)
+        alpha = rows[1, :, 0]
+        peaks = np.nonzero((alpha[1:-1] > alpha[:-2]) & (alpha[1:-1] >= alpha[2:]))[0]
+        assert len(peaks) == 5
+        layer_colors = rows[0, peaks + 1, :3]
+        assert layer_colors.max(axis=1).min() > 0.0  # the layers are colored in the bar too
     finally:
         annotations.unregister()
 

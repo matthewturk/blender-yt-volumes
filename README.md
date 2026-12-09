@@ -338,7 +338,8 @@ A "max" zoom target is placed once a render or the viewport preview has found
 it; spherical volumes aren't supported yet.
 
 ## Colorbars
-**Add Colorbar** (in a Geometry Nodes transfer function's panel) makes the
+**Add Colorbar** (in the Volume Override panel, for any of the three transfer
+function modes) makes the
 scene's **annotation scene** if it has none, and adds a colorbar of that
 volume's transfer function to it. The annotation scene is flat: an
 orthographic camera puts x from 0 to 1 across the frame and y from 0 up to
@@ -352,15 +353,22 @@ Properties > Performance > Compositor), which yt_idv volumes get only on the
 Vulkan or Metal GPU backend; otherwise switch the annotation scene to Cycles. F12 asks
 before rendering a setup that would crash.
 
-A colorbar is a mesh object whose **yt Colorbar** modifier reads the volume
-live: the bar shows the transfer function as rendered on that frame, slots
-mid-blend included, with ticks and labels in log10 of the field across the
-range the last render fitted, and its opacity drawn above. The modifier's
+A colorbar is a mesh object whose **yt Colorbar** modifier draws the
+transfer function the volume renders with, whichever mode it is in (Geometry
+Nodes, yt Layers or a yt Transfer Function): its colors, with ticks and labels
+in log10 of the field across the range the last render fitted (or Min/Max
+before one, or with Fit to Data off), and its opacity drawn above. The add-on
+writes the transfer function into the modifier's **Table** Image (three rows:
+RGB, opacity, log10 value; packed in the .blend) after each volume render and
+shortly after you change the look, so the bar follows keyframed looks and
+slots mid-blend. The modifier's
 inputs set the bar's width and height, the tick spacing (in decades) and
 decimals, label size, title, text color, and whether and how (linearly or
 over a number of decades) to draw the opacity. The bar starts from the
-object's origin, so moving or scaling the object places it. Ticks appear
-after the first render has fitted the range.
+object's origin, so moving or scaling the object places it. A file made
+before this keeps its old **yt Colorbar** group, which reads only a Geometry
+Nodes transfer function; delete that group (and its colorbars) and add them
+again to get the new one.
 
 ## Scale bars and your own annotations
 **Add > yt Annotation** (Shift+A in the 3D viewport, or the menu beside the

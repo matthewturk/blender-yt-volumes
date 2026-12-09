@@ -12,6 +12,8 @@ import os
 import re
 
 import bpy
+import numpy as np
+from bpy.app.handlers import persistent
 
 from . import annotation_library, units
 
@@ -24,6 +26,9 @@ MATERIAL_NAME = "yt Annotation"
 COLOR_ATTRIBUTE = "yt_annotation_color"  # scene-linear; the material emits it
 TICK_ATTRIBUTE = "yt_tick_value"
 CAMERA_HEIGHT = 10.0
+TABLE_INPUT = "Table"
+TABLE_BINS = 1024  # columns of a colorbar's table Image
+TABLE_DEBOUNCE = 0.2  # seconds after a look change before rewriting colorbar tables
 ASSET_LIBRARY = annotation_library.BLEND
 
 
@@ -275,6 +280,11 @@ def add_from_library(scene, name, volume=None, collection=None, probe=None):
         elif isinstance(getattr(item, "default_value", None), bpy.types.ID):
             # A new modifier takes the group's value defaults but not its material or object ones.
             _set_input(modifier, item.name, item.default_value)
+    if volume is not None and any(m is modifier for m, _ in _colorbar_modifiers(volume)):
+        try:
+            update_colorbars(volume)
+        except Exception as exc:  # the next render or look change fills it in
+            print(f"yt_volumes: colorbar of {volume.name!r} left empty: {type(exc).__name__}: {exc}")
     return obj
 
 
@@ -283,6 +293,130 @@ def add_colorbar(scene, volume):
     scene (made if needed), below any others there.
     """
     return add_from_library(scene, COLORBAR_GROUP, volume)
+
+
+def colorbar_table(volume):
+    """`(3, TABLE_BINS, 4)` float rows, bottom first, of the transfer function
+    `volume` renders with: scene-linear RGB, opacity, then log10 value (in
+    RGB; alpha is 1 throughout). None for modes without a transfer function.
+    """
+    from . import tf_plot, transfer_function_nodes
+
+    tf = tf_plot.transfer_function(volume)
+    if tf is None:
+        return None
+    rgba = np.stack([np.asarray(channel.y, dtype=np.float64) for channel in tf.funcs], axis=-1)
+    # Keep each column's maximum so thin yt Layers stay visible.
+    edges = np.linspace(0, len(rgba), TABLE_BINS + 1).astype(int)
+    rgba = np.maximum.reduceat(rgba, np.minimum(edges[:-1], len(rgba) - 1), axis=0)
+    brightest = rgba[:, :3].max()
+    if brightest > 1.0:  # Brightness Ramp
+        rgba[:, :3] /= brightest
+    low, high = tf.x_bounds
+    table = np.ones((3, TABLE_BINS, 4), dtype=np.float32)
+    table[0, :, :3] = transfer_function_nodes._srgb_to_linear(rgba[:, :3])  # yt's colors are display values
+    table[1, :, :3] = np.clip(rgba[:, 3:], 0.0, 1.0)
+    table[2, :, :3] = np.linspace(low, high, TABLE_BINS)[:, None]
+    return table
+
+
+def _colorbar_modifiers(volume=None):
+    """`(modifier, its Volume)` for Geometry Nodes modifiers with a Volume object
+    input and a Table image input, only those showing `volume` if given.
+    """
+    found = []
+    for obj in bpy.data.objects:
+        for modifier in obj.modifiers:
+            if modifier.type != "NODES" or modifier.node_group is None:
+                continue
+            inputs = {i.name: i for i in modifier.node_group.interface.items_tree
+                      if i.item_type == "SOCKET" and i.in_out == "INPUT"}
+            shown = inputs.get("Volume")
+            table = inputs.get(TABLE_INPUT)
+            if (shown is None or shown.socket_type != "NodeSocketObject"
+                    or table is None or table.socket_type != "NodeSocketImage"):
+                continue
+            target = getattr(modifier.properties.inputs, shown.identifier).value
+            if target is not None and (volume is None or target == volume):
+                found.append((modifier, target))
+    return found
+
+
+def _get_input(modifier, name):
+    item = next(i for i in modifier.node_group.interface.items_tree
+                if i.item_type == "SOCKET" and i.in_out == "INPUT" and i.name == name)
+    return getattr(modifier.properties.inputs, item.identifier).value
+
+
+def update_colorbars(volume):
+    """Write `volume`'s transfer function into its colorbars' Table Image,
+    making one if they have none. A no-op without colorbars, for modes
+    without a transfer function, or if unchanged.
+    """
+    modifiers = [m for m, _ in _colorbar_modifiers(volume)]
+    if not modifiers:
+        return
+    table = colorbar_table(volume)
+    if table is None:
+        return
+    image = next((i for i in (_get_input(m, TABLE_INPUT) for m in modifiers) if i is not None), None)
+    if image is None:
+        image = bpy.data.images.new(f"yt Colorbar {volume.name}", TABLE_BINS, 3, alpha=True, float_buffer=True)
+        image.colorspace_settings.name = "Non-Color"
+    for modifier in modifiers:
+        if _get_input(modifier, TABLE_INPUT) != image:
+            _set_input(modifier, TABLE_INPUT, image)
+            modifier.id_data.update_tag()
+    height, width = table.shape[:2]
+    if tuple(image.size) != (width, height):
+        image.scale(width, height)
+    current = np.empty(len(image.pixels), dtype=np.float32)
+    image.pixels.foreach_get(current)
+    if np.array_equal(current, table.ravel()):
+        return
+    image.pixels.foreach_set(table.ravel())
+    # Generated images lose edited pixels on reload unless packed; PNG would clamp them.
+    image.file_format = "OPEN_EXR"
+    image.pack()
+    image.update()
+    for modifier in modifiers:  # new pixels alone don't re-evaluate the modifier
+        modifier.id_data.update_tag()
+
+
+_table_signatures = {}  # volume name -> tf_plot signature its colorbars' table was written at
+_table_pending = set()
+
+
+def _rewrite_table(name):
+    from . import tf_plot
+
+    _table_pending.discard(name)
+    volume = bpy.data.objects.get(name)
+    if volume is None:
+        return None
+    try:
+        signature = tf_plot._signature(volume)
+        if _table_signatures.get(name) != signature:
+            _table_signatures[name] = signature
+            update_colorbars(volume)
+    except Exception as exc:  # e.g. yt missing, or a yt Transfer Function file with an error
+        print(f"yt_volumes: colorbar of {name!r} not updated: {type(exc).__name__}: {exc}")
+    return None
+
+
+@persistent
+def _on_depsgraph_update(scene, depsgraph):
+    # Keeps colorbars in step with look edits in the UI; renders call update_colorbars themselves.
+    # Evaluating the depsgraph again from inside this handler crashes, so the work waits for a timer.
+    from . import tf_plot
+
+    for volume in {v for _, v in _colorbar_modifiers()}:
+        props = getattr(volume, "volume_override", None)
+        if props is None or not props.is_volume_override or props.renderer_mode not in tf_plot.MODES:
+            continue
+        if volume.name not in _table_pending:
+            _table_pending.add(volume.name)
+            bpy.app.timers.register(lambda name=volume.name: _rewrite_table(name), first_interval=TABLE_DEBOUNCE)
 
 
 def add_field_of_view(scene, volume):
@@ -437,9 +571,16 @@ def register():
     for cls in _CLASSES:
         bpy.utils.register_class(cls)
     bpy.types.VIEW3D_MT_add.append(_draw_add_menu)
+    bpy.app.handlers.depsgraph_update_post.append(_on_depsgraph_update)
+    bpy.app.handlers.frame_change_post.append(_on_depsgraph_update)  # keyframed look settings
 
 
 def unregister():
+    for handlers in (bpy.app.handlers.depsgraph_update_post, bpy.app.handlers.frame_change_post):
+        if _on_depsgraph_update in handlers:
+            handlers.remove(_on_depsgraph_update)
+    _table_signatures.clear()
+    _table_pending.clear()
     bpy.types.VIEW3D_MT_add.remove(_draw_add_menu)
     for cls in reversed(_CLASSES):
         if cls.is_registered:
